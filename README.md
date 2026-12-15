@@ -20,6 +20,28 @@ make
 ./testingmlp
 ```
 
+You can configure the benchmark with environment variables:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MLP_START` | 32768 | Smallest array size, in units of 8 KiB (1024 64-bit words). The default is 256 MiB. |
+| `MLP_STOP` | 32768 | Largest array size, in the same units. It must be at least `MLP_START`. |
+| `MLP_MAX_MLP` | 40 | Largest number of lanes to test (at most 200). |
+| `MLP_REPEAT` | 30 | Number of runs for each number of lanes. We keep the fastest. |
+| `MLP_CSV` | 0 | `1`: output bandwidths (MB/s) as CSV. `2`: output speedups as CSV. |
+| `MLP_DISTRIBUTION` | 0 | `1`: also print timing statistics for each number of lanes. |
+
+From `MLP_START` to `MLP_STOP`, the size grows by a factor of 2^(1/4) at each step. The benchmark uses
+twice the array size in memory, because it needs an index as large as the array.
+
+For example, to test a 1 GiB array with up to 99 lanes, pinned to one core:
+
+```
+MLP_START=131072 MLP_STOP=131072 MLP_MAX_MLP=99 MLP_REPEAT=5 MLP_CSV=1 taskset -c 0 ./testingmlp > mlp.csv
+```
+
+The CSV mode skips a check done for each number of lanes, which is slow on large arrays.
+
 
 ## Sample output
 

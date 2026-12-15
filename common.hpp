@@ -10,8 +10,8 @@
 #include <stdio.h>
 #include <time.h>
 
-/* max MLP value tested with the naked strategy */
-constexpr int NAKED_MAX = 100;
+/* one more than the max MLP value tested with the naked strategy, must match MAX_LANES in gen.py */
+constexpr int NAKED_MAX = 201;
 
 void naked_measure_body(float (&time_measure)[NAKED_MAX], uint64_t *bigarray, size_t howmanyhits, size_t repeat);
 

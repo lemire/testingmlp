@@ -7,6 +7,7 @@
 #ifdef __linux__
 #include <malloc.h>
 #endif
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <random>
@@ -17,6 +18,19 @@ int getenv_int(const char *var, int def) {
     return val ? atoi(val) : def;
 }
 
+/** like getenv_int, but exits with an error unless the value is an integer >= 1 */
+int getenv_positive_int(const char *var, int def) {
+    const char *val = getenv(var);
+    if (!val) return def;
+    char *end;
+    long v = strtol(val, &end, 10);
+    if (end == val || *end != '\0' || v < 1 || v > INT_MAX) {
+        fprintf(stderr, "Error: %s must be a positive integer (got '%s').\n", var, val);
+        exit(EXIT_FAILURE);
+    }
+    return v;
+}
+
 bool getenv_bool(const char *var) {
     const char *val = getenv(var);
     return val && strcmp(val, "1") == 0;
@@ -24,8 +38,10 @@ bool getenv_bool(const char *var) {
 
 const int do_csv       = getenv_int("MLP_CSV", 0);
 const int do_distr     = getenv_int("MLP_DISTRIBUTION", 0);
-const size_t len_start = getenv_int("MLP_START", 32 * 1024) * 1024ull; // 1 KiB
-const size_t len_end   = getenv_int("MLP_STOP",  32 * 1024) * 1024ull; // 256 MiB
+// array sizes are given in units of 1024 64-bit words (8 KiB): the default is 256 MiB
+const size_t len_start = getenv_positive_int("MLP_START", 32 * 1024) * 1024ull;
+const size_t len_end   = getenv_positive_int("MLP_STOP",  32 * 1024) * 1024ull;
+const int repeat       = getenv_positive_int("MLP_REPEAT", 30); // runs per lane count, we keep the fastest
 
 
 FILE* ifile = do_csv ? stderr : stdout;
@@ -216,7 +232,6 @@ int naked_measure(uint64_t* bigarray, uint64_t* index, size_t length, size_t max
 
   float time_measure[NAKED_MAX] = {};
   size_t howmanyhits = length;
-  int repeat = 30;
   if (do_csv) {
     printi("Running test for length %zu\n", length);
     printf("%zu", length);
@@ -281,7 +296,17 @@ void *malloc_aligned(size_t size, size_t alignment) {
 
 int main() {
   assert(do_csv >= 0 && do_csv <= 2);
-  size_t max_mlp = getenv_int("MLP_MAX_MLP", 40);
+  size_t max_mlp = getenv_positive_int("MLP_MAX_MLP", 40);
+  if (max_mlp >= NAKED_MAX) {
+    fprintf(stderr, "Error: MLP_MAX_MLP=%zu is too large, the maximum is %d.\n", max_mlp, NAKED_MAX - 1);
+    return EXIT_FAILURE;
+  }
+  if (len_start > len_end) {
+    fprintf(stderr, "Error: MLP_START (%zu) is greater than MLP_STOP (%zu), there is nothing to measure.\n"
+        "Both are in units of 8 KiB and default to 32768 (256 MiB). For example, use\n"
+        "MLP_START=131072 MLP_STOP=131072 for a 1 GiB array.\n", len_start / 1024, len_end / 1024);
+    return EXIT_FAILURE;
+  }
   printi("Initializing array made of %zu 64-bit words (%5.2f MiB).\n", len_end, len_end * 8. / 1024. / 1024.);
   uint64_t *array = (uint64_t *)malloc_aligned(sizeof(uint64_t) * len_end, 2 * 1024 * 1024);
 #ifdef __linux__  
