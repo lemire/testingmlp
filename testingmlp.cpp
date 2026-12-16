@@ -6,42 +6,40 @@
 #include <tuple>
 #ifdef __linux__
 #include <malloc.h>
+#include <sched.h>
+#include <fstream>
+#include <string>
 #endif
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+#include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <random>
 #include <sys/mman.h>
 
-int getenv_int(const char *var, int def) {
-    const char *val = getenv(var);
-    return val ? atoi(val) : def;
-}
-
-/** like getenv_int, but exits with an error unless the value is an integer >= 1 */
-int getenv_positive_int(const char *var, int def) {
+/** integer value of an environment variable (def if unset), exits with an error unless it is in [min, max] */
+int getenv_int(const char *var, int def, int min, int max) {
     const char *val = getenv(var);
     if (!val) return def;
     char *end;
+    errno = 0;
     long v = strtol(val, &end, 10);
-    if (end == val || *end != '\0' || v < 1 || v > INT_MAX) {
-        fprintf(stderr, "Error: %s must be a positive integer (got '%s').\n", var, val);
+    if (end == val || *end != '\0' || errno == ERANGE || v < min || v > max) {
+        fprintf(stderr, "Error: %s must be an integer between %d and %d (got '%s').\n", var, min, max, val);
         exit(EXIT_FAILURE);
     }
     return v;
 }
 
-bool getenv_bool(const char *var) {
-    const char *val = getenv(var);
-    return val && strcmp(val, "1") == 0;
-}
-
-const int do_csv       = getenv_int("MLP_CSV", 0);
-const int do_distr     = getenv_int("MLP_DISTRIBUTION", 0);
+const int do_csv       = getenv_int("MLP_CSV", 0, 0, 2);
+const int do_distr     = getenv_int("MLP_DISTRIBUTION", 0, 0, 1);
 // array sizes are given in units of 1024 64-bit words (8 KiB): the default is 256 MiB
-const size_t len_start = getenv_positive_int("MLP_START", 32 * 1024) * 1024ull;
-const size_t len_end   = getenv_positive_int("MLP_STOP",  32 * 1024) * 1024ull;
-const int repeat       = getenv_positive_int("MLP_REPEAT", 30); // runs per lane count, we keep the fastest
+const size_t len_start = getenv_int("MLP_START", 32 * 1024, 1, INT_MAX) * 1024ull;
+const size_t len_end   = getenv_int("MLP_STOP",  32 * 1024, 1, INT_MAX) * 1024ull;
+const int repeat       = getenv_int("MLP_REPEAT", 30, 1, INT_MAX); // runs per lane count, we keep the fastest
 
 
 FILE* ifile = do_csv ? stderr : stdout;
@@ -283,37 +281,111 @@ void print_page_info(uint64_t *array, size_t length) {
     printi("Couldn't determine hugepage info (you are probably not running as root)\n");
   }
 }
+
+/** size in bytes of the last-level cache visible to the current core, or 0 if unknown */
+size_t last_level_cache_size() {
+  int cpu = sched_getcpu();
+  if (cpu < 0) cpu = 0;
+  const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cache/index";
+  int best_level = 0;
+  size_t best_size = 0;
+  for (int i = 0; ; i++) {
+    const std::string dir = base + std::to_string(i);
+    int level;
+    if (!(std::ifstream(dir + "/level") >> level)) break; // no more caches
+    std::string type;
+    std::ifstream(dir + "/type") >> type;
+    if (type == "Instruction") continue;
+    // the size is given as, e.g., "32768K"
+    size_t size;
+    std::ifstream size_file(dir + "/size");
+    if (!(size_file >> size)) continue;
+    char unit = 0;
+    size_file >> unit;
+    if (unit == 'K') size *= 1024;
+    else if (unit == 'M') size *= 1024 * 1024;
+    if (level > best_level) {
+      best_level = level;
+      best_size = size;
+    }
+  }
+  return best_size;
+}
+#elif defined(__APPLE__)
+/** size in bytes of the last-level cache reported by macOS, or 0 if unknown */
+size_t last_level_cache_size() {
+  // Intel Macs have an L3. On Apple Silicon, the last reported level is the L2: we want the
+  // one of the performance cores (perflevel0) because hw.l2cachesize is for the efficiency cores.
+  for (const char *name : {"hw.l3cachesize", "hw.perflevel0.l2cachesize", "hw.l2cachesize"}) {
+    uint64_t size = 0;
+    size_t len = sizeof(size);
+    if (sysctlbyname(name, &size, &len, nullptr, 0) == 0 && size > 0) return size;
+  }
+  return 0;
+}
+#else
+size_t last_level_cache_size() { return 0; } // unknown
 #endif
 
+/** warn if the smallest array to be tested is not much larger than the last-level cache */
+void check_cache_size() {
+  // With random accesses, about 1/N of the hits are served by the cache when
+  // the array is N times larger than the cache.
+  constexpr size_t min_ratio = 8;
+  const size_t cache = last_level_cache_size();
+  if (cache == 0) {
+    printi("Couldn't determine the size of the last-level cache: make sure that the array is much larger.\n");
+    return;
+  }
+  const double mib = 1024. * 1024.;
+  printi("Last-level cache: %.2f MiB.\n", cache / mib);
+#if defined(__APPLE__) && defined(__aarch64__)
+  printi("Note: this is the L2 cache. Apple Silicon also has a system-level cache (SLC), possibly larger,\n"
+      "but macOS does not report its size.\n");
+#endif
+  const size_t bytes = len_start * sizeof(uint64_t);
+  if (bytes / min_ratio < cache) {
+    const size_t units = (cache * min_ratio + 8191) / 8192; // MLP_START is in units of 8 KiB
+    fflush(ifile);
+    fprintf(stderr, "Warning: the %sarray (%.2f MiB) is only %.1f times the size of the last-level cache (%.2f MiB).\n"
+        "Many accesses may be served by the cache instead of the RAM. We recommend an array at least\n"
+        "%zu times larger than the cache: MLP_START=%zu MLP_STOP=%zu\n",
+        len_start == len_end ? "" : "smallest ", bytes / mib, double(bytes) / cache, cache / mib,
+        min_ratio, units, std::max(units, len_end / 1024));
+  }
+}
+
+/** exits with an error if the allocation fails */
 void *malloc_aligned(size_t size, size_t alignment) {
 #ifdef __linux__
   size = ((size - 1) / alignment + 1) * alignment;
-  return memalign(alignment, size);
+  void *p = memalign(alignment, size);
 #else
-  return malloc(size); // ignores alignment?
+  void *p = malloc(size); // ignores alignment?
 #endif
+  if (!p) {
+    fprintf(stderr, "Error: could not allocate %.2f MiB, try a smaller MLP_STOP.\n", size / (1024. * 1024.));
+    exit(EXIT_FAILURE);
+  }
+  return p;
 }
 
 int main() {
-  assert(do_csv >= 0 && do_csv <= 2);
-  size_t max_mlp = getenv_positive_int("MLP_MAX_MLP", 40);
-  if (max_mlp >= NAKED_MAX) {
-    fprintf(stderr, "Error: MLP_MAX_MLP=%zu is too large, the maximum is %d.\n", max_mlp, NAKED_MAX - 1);
-    return EXIT_FAILURE;
-  }
+  size_t max_mlp = getenv_int("MLP_MAX_MLP", 40, 1, NAKED_MAX - 1);
   if (len_start > len_end) {
     fprintf(stderr, "Error: MLP_START (%zu) is greater than MLP_STOP (%zu), there is nothing to measure.\n"
         "Both are in units of 8 KiB and default to 32768 (256 MiB). For example, use\n"
         "MLP_START=131072 MLP_STOP=131072 for a 1 GiB array.\n", len_start / 1024, len_end / 1024);
     return EXIT_FAILURE;
   }
+  check_cache_size();
   printi("Initializing array made of %zu 64-bit words (%5.2f MiB).\n", len_end, len_end * 8. / 1024. / 1024.);
   uint64_t *array = (uint64_t *)malloc_aligned(sizeof(uint64_t) * len_end, 2 * 1024 * 1024);
+  uint64_t *index = (uint64_t *)malloc_aligned(sizeof(uint64_t) * len_end, 2 * 1024 * 1024);
 #ifdef __linux__  
   madvise(array, len_end * 8, MADV_HUGEPAGE);
 #endif
   std::fill(array, array + len_end, -1);
-  uint64_t *index    = (uint64_t *)malloc_aligned(sizeof(uint64_t) * len_end, 2 * 1024 * 1024);
 #ifdef __linux__  
   print_page_info(array, len_end);
 #endif

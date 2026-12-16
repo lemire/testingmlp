@@ -34,6 +34,11 @@ You can configure the benchmark with environment variables:
 From `MLP_START` to `MLP_STOP`, the size grows by a factor of 2^(1/4) at each step. The benchmark uses
 twice the array size in memory, because it needs an index as large as the array.
 
+The array should be much larger than the last-level cache, otherwise you are measuring the cache and not
+the RAM. Under Linux and macOS, the benchmark queries the size of the last-level cache and prints a warning
+(to the standard error) if the smallest array is less than 8 times larger. On Apple Silicon, the check relies
+on the L2 cache of the performance cores, because macOS does not report the size of the system-level cache.
+
 For example, to test a 1 GiB array with up to 99 lanes, pinned to one core:
 
 ```
